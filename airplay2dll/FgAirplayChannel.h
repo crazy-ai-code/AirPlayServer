@@ -40,7 +40,7 @@ public:
 	int initFFmpeg(const void* privatedata, int privatedatalen);
 	void unInitFFmpeg();
 	float setScale(float fRatio);
-	int decodeH264Data(SFgH264Data* data, const char* remoteName, const char* remoteDeviceId);
+	int decodeH264Data(SFgH264Data* data, const char* remoteName, const char* remoteDeviceId, uint64_t generation);
 	int scaleH264Data(SFgVideoFrame* ppFrame);
 
 protected:

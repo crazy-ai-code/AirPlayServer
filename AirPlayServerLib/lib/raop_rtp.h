@@ -13,6 +13,8 @@
  */
 
 #ifndef RAOP_RTP_H
+
+#include <stdint.h>
 #define RAOP_RTP_H
 
 /* For raop_callbacks_t */
@@ -29,6 +31,7 @@ typedef struct h264codec_s h264codec_t;
 
 raop_rtp_t *raop_rtp_init(logger_t *logger, raop_callbacks_t *callbacks, const unsigned char *remote, int remotelen,
                           const char* remoteName, const char* remoteDeviceId,
+                          uint64_t generation,
                           const unsigned char *aeskey, const unsigned char *aesiv, const unsigned char *ecdh_secret, unsigned short timing_rport);
 
 void raop_rtp_start_audio(raop_rtp_t *raop_rtp, int use_udp, unsigned short control_rport, unsigned short timing_rport,

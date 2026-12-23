@@ -1,4 +1,4 @@
-﻿#include "pch.h"
+#include "pch.h"
 #include "FgAirplayServer.h"
 #include "Airplay2Head.h"
 #include <thread>
@@ -48,7 +48,7 @@ FgAirplayServer::~FgAirplayServer()
 {
 	m_pCallback = NULL;
 
-	clearChannels();
+	printf("[native] clear channels\n"); fflush(stdout); clearChannels();
 
 	CloseHandle(m_mutexMap);
 }
@@ -71,10 +71,10 @@ int FgAirplayServer::start(const char serverName[AIRPLAY_NAME_LEN],
 
 		m_pAirplay = airplay_init(10, &m_stAirplayCB, pemstr, &ret);
 		if (m_pAirplay == NULL) {
-			ret = -1;
+			ret = -101;
 			break;
 		}
-		ret = airplay_start(m_pAirplay, &airplay_port, hwaddr, sizeof(hwaddr), NULL);
+		ret = airplay_start(m_pAirplay, &airplay_port, hwaddr, sizeof(hwaddr), NULL); printf("[native] airplay_start=%d\n", ret); fflush(stdout);
 		if (ret < 0) {
 			break;
 		}
@@ -83,13 +83,13 @@ int FgAirplayServer::start(const char serverName[AIRPLAY_NAME_LEN],
 
 		m_pRaop = raop_init(10, &m_stRaopCB);
 		if (m_pRaop == NULL) {
-			ret = -1;
+			ret = -102;
 			break;
 		}
 
 		raop_set_log_level(m_pRaop, RAOP_LOG_DEBUG);
 		raop_set_log_callback(m_pRaop, &log_callback, this);
-		ret = raop_start(m_pRaop, &raop_port);
+		ret = raop_start(m_pRaop, &raop_port); printf("[native] raop_start=%d\n", ret); fflush(stdout);
 		if (ret < 0) {
 			break;
 		}
@@ -97,14 +97,14 @@ int FgAirplayServer::start(const char serverName[AIRPLAY_NAME_LEN],
 
 		m_pDnsSd = dnssd_init(&ret);
 		if (m_pDnsSd == NULL) {
-			ret = -1;
+			ret = -103;
 			break;
 		}
-		ret = dnssd_register_raop(m_pDnsSd, serverName, raop_port, hwaddr, sizeof(hwaddr), 0);
+		ret = dnssd_register_raop(m_pDnsSd, serverName, raop_port, hwaddr, sizeof(hwaddr), 0); printf("[native] register_raop=%d\n", ret); fflush(stdout);
 		if (ret < 0) {
 			break;
 		}
-		ret = dnssd_register_airplay(m_pDnsSd, serverName, airplay_port, hwaddr, sizeof(hwaddr));
+		ret = dnssd_register_airplay(m_pDnsSd, serverName, airplay_port, hwaddr, sizeof(hwaddr)); printf("[native] register_airplay=%d\n", ret); fflush(stdout);
 		if (ret < 0) {
 			break;
 		}
@@ -112,11 +112,11 @@ int FgAirplayServer::start(const char serverName[AIRPLAY_NAME_LEN],
 		raop_log_info(m_pRaop, "Startup complete... Kill with Ctrl+C\n");
 	} while (false);
 
-	if (ret != 0) {
-		stop();
-	}
-
-	return 0;
+	if (ret != 0) { printf("[native] start cleanup begin ret=%d\n", ret); fflush(stdout);
+        stop();
+    }
+    // IPHONE_MIRROR_RUST_BRIDGE_RETURN_STATUS
+    return ret;
 }
 
 void FgAirplayServer::stop()
@@ -125,32 +125,27 @@ void FgAirplayServer::stop()
 	if (m_pDnsSd) {
 		dnssd_unregister_airplay(m_pDnsSd);
 		dnssd_unregister_raop(m_pDnsSd);
-		dnssd_destroy(m_pDnsSd);
+		printf("[native] destroy dnssd\n"); fflush(stdout); dnssd_destroy(m_pDnsSd);
 		m_pDnsSd = NULL;
 	}
 
-	// Wait a bit to let any in-flight callbacks complete
-	// This prevents crashes from callbacks accessing destroyed objects
-	Sleep(100);
 
 	// Now destroy the servers
 	if (m_pRaop) {
-		raop_destroy(m_pRaop);
+		printf("[native] destroy raop\n"); fflush(stdout); raop_destroy(m_pRaop);
 // 		raop_set_log_callback(m_pRaop, &log_callback, NULL);
 		m_pRaop = NULL;
 	}
 
 	if (m_pAirplay) {
-		airplay_destroy(m_pAirplay);
+		printf("[native] destroy airplay\n"); fflush(stdout); airplay_destroy(m_pAirplay);
 // 		airplay_set_log_callback(m_pAirplay, &log_callback, NULL);
 		m_pAirplay = NULL;
 	}
 
-	// Wait again to ensure all callbacks have finished
-	Sleep(100);
 
 	// Clear all channels
-	clearChannels();
+	printf("[native] clear channels\n"); fflush(stdout); clearChannels();
 	
 	// Finally, clear the callback pointer
 	m_pCallback = NULL;
@@ -158,12 +153,13 @@ void FgAirplayServer::stop()
 
 float FgAirplayServer::setScale(float fRatio)
 {
+	CAutoLock oLock(m_mutexMap, "setScale");
 	m_fScaleRatio = min(10, max(0.1, fRatio));
 
 	FgAirplayChannelMap::iterator it;
 	for (it = m_mapChannel.begin(); it != m_mapChannel.end(); ++it)
 	{
-		it->second->setScale(m_fScaleRatio);
+		it->second.channel->setScale(m_fScaleRatio);
 	}
 	return m_fScaleRatio;
 }
@@ -174,42 +170,77 @@ void FgAirplayServer::clearChannels()
 	while (m_mapChannel.size() > 0)
 	{
 		FgAirplayChannelMap::iterator it = m_mapChannel.begin();
-		it->second->release();
+		it->second.channel->release();
 		m_mapChannel.erase(it);
 	}
 }
 
-FgAirplayChannel* FgAirplayServer::getChannel(const char* remoteDeviceId)
+FgAirplayChannel* FgAirplayServer::getChannel(const char* remoteDeviceId, uint64_t generation)
 {
-	std::string deviceId(remoteDeviceId);
-	FgAirplayChannel* pChannel = m_mapChannel[deviceId];
-	if (NULL == pChannel)
-	{
-		pChannel = new FgAirplayChannel(m_pCallback);
-		m_mapChannel[deviceId] = pChannel;
-	}
+    if (remoteDeviceId == NULL || generation == 0) {
+        return NULL;
+    }
+    const std::string deviceId(remoteDeviceId);
+    FgAirplayChannel* staleChannel = NULL;
+    FgAirplayChannel* channel = NULL;
+    {
+        CAutoLock lock(m_mutexMap, "getChannel");
+        FgAirplayChannelMap::iterator it = m_mapChannel.find(deviceId);
+        if (it != m_mapChannel.end()) {
+            if (it->second.generation == generation) {
+                return it->second.channel;
+            }
+            if (it->second.generation > generation) {
+                return NULL;
+            }
+            staleChannel = it->second.channel;
+            m_mapChannel.erase(it);
+        }
+        channel = new FgAirplayChannel(m_pCallback);
+        if (channel != NULL) {
+            // New sessions inherit the receiver's current video scale.
+            channel->setScale(m_fScaleRatio);
+            FgAirplayChannelEntry entry = { generation, channel };
+            m_mapChannel.insert(std::make_pair(deviceId, entry));
+        }
+    }
+    if (staleChannel != NULL) {
+        staleChannel->release();
+    }
+    return channel;
+}
 
-	return pChannel;
+FgAirplayChannel* FgAirplayServer::findChannel(const char* remoteDeviceId, uint64_t generation)
+{
+    if (remoteDeviceId == NULL || generation == 0) {
+        return NULL;
+    }
+    CAutoLock lock(m_mutexMap, "findChannel");
+    FgAirplayChannelMap::iterator it = m_mapChannel.find(remoteDeviceId);
+    if (it == m_mapChannel.end() || it->second.generation != generation) {
+        return NULL;
+    }
+    it->second.channel->addRef();
+    return it->second.channel;
 }
 
 
-void FgAirplayServer::connected(void* cls, const char* remoteName, const char* remoteDeviceId)
+void FgAirplayServer::connected(void* cls, const char* remoteName, const char* remoteDeviceId, uint64_t generation)
 {
 	FgAirplayServer* pServer = (FgAirplayServer*)cls;
 	if (!pServer)
 	{
 		return;
 	}
-	CAutoLock oLock(pServer->m_mutexMap, "connected");
-	pServer->getChannel(remoteDeviceId);
 
+	pServer->getChannel(remoteDeviceId, generation);
 	if (pServer->m_pCallback != NULL)
 	{
-		pServer->m_pCallback->connected(remoteName, remoteDeviceId);
+		pServer->m_pCallback->connected(remoteName, remoteDeviceId, generation);
 	}
 }
 
-void FgAirplayServer::disconnected(void* cls, const char* remoteName, const char* remoteDeviceId)
+void FgAirplayServer::disconnected(void* cls, const char* remoteName, const char* remoteDeviceId, uint64_t generation)
 {
 	FgAirplayServer* pServer = (FgAirplayServer*)cls;
 	if (!pServer)
@@ -220,12 +251,12 @@ void FgAirplayServer::disconnected(void* cls, const char* remoteName, const char
 	// Safely call the callback
 	if (pServer->m_pCallback != NULL)
 	{
-		pServer->m_pCallback->disconnected(remoteName, remoteDeviceId);
+		pServer->m_pCallback->disconnected(remoteName, remoteDeviceId, generation);
 	}
 
 	// Wait a bit to ensure any in-flight video/audio processing completes
 	// This prevents accessing channels that are about to be deleted
-	Sleep(50);
+	// Channel references protect in-flight decoder callbacks.
 
 	// Now safely remove the channel
 	FgAirplayChannel* pChannel = NULL;
@@ -233,8 +264,8 @@ void FgAirplayServer::disconnected(void* cls, const char* remoteName, const char
 		CAutoLock oLock(pServer->m_mutexMap, "disconnected");
 		std::string deviceId(remoteDeviceId);
 		FgAirplayChannelMap::iterator it = pServer->m_mapChannel.find(deviceId);
-		if (it != pServer->m_mapChannel.end()) {
-			pChannel = it->second;
+		if (it != pServer->m_mapChannel.end() && it->second.generation == generation) {
+			pChannel = it->second.channel;
 			pServer->m_mapChannel.erase(it);
 		}
 	}
@@ -276,7 +307,7 @@ void FgAirplayServer::audio_set_coverart(void* cls, void* session, const void* b
 // {
 // }
 
-void FgAirplayServer::audio_process(void* cls, pcm_data_struct* data, const char* remoteName, const char* remoteDeviceId)
+void FgAirplayServer::audio_process(void* cls, pcm_data_struct* data, const char* remoteName, const char* remoteDeviceId, uint64_t generation)
 {
 	FgAirplayServer* pServer = (FgAirplayServer*)cls;
 	if (!pServer)
@@ -301,7 +332,7 @@ void FgAirplayServer::audio_process(void* cls, pcm_data_struct* data, const char
 		frame->data = new uint8_t[frame->dataLen];
 		memcpy(frame->data, data->data, frame->dataLen);
 
-		pServer->m_pCallback->outputAudio(frame, remoteName, remoteDeviceId);
+		pServer->m_pCallback->outputAudio(frame, remoteName, remoteDeviceId, generation);
 		delete[] frame->data;
 		delete frame;
 	}
@@ -315,7 +346,7 @@ void FgAirplayServer::audio_destroy(void* cls, void* session, const char* remote
 {
 }
 
-void FgAirplayServer::video_process(void* cls, h264_decode_struct* h264data, const char* remoteName, const char* remoteDeviceId)
+void FgAirplayServer::video_process(void* cls, h264_decode_struct* h264data, const char* remoteName, const char* remoteDeviceId, uint64_t generation)
 {
 
 	FgAirplayServer* pServer = (FgAirplayServer*)cls;
@@ -354,21 +385,19 @@ void FgAirplayServer::video_process(void* cls, h264_decode_struct* h264data, con
 
 	FgAirplayChannel* pChannel = NULL;
 	{
-		CAutoLock oLock(pServer->m_mutexMap, "video_process");
+
 		// Check again inside the lock in case we're shutting down
 		if (!pServer->m_pCallback) {
 			delete[] pData->data;
 			delete pData;
 			return;
 		}
-		pChannel = pServer->getChannel(remoteDeviceId);
-		if (pChannel) {
-			pChannel->addRef();
-		}
+		pChannel = pServer->findChannel(remoteDeviceId, generation);
+
 	}
 	if (pChannel)
 	{
-		pChannel->decodeH264Data(pData, remoteName, remoteDeviceId);
+		pChannel->decodeH264Data(pData, remoteName, remoteDeviceId, generation);
 		pChannel->release();
 	}
 	delete[] pData->data;
@@ -422,7 +451,7 @@ BOOL GetMacAddress(char strMac[6])
 	AdapterInfoSize = 0;
 	Err = GetAdaptersInfo(NULL, &AdapterInfoSize);
 	if ((Err != 0) && (Err != ERROR_BUFFER_OVERFLOW)) {
-		printf("���������Ϣʧ��!");
+		printf("���������Ϣʧ��?");
 		return   FALSE;
 	}
 	//   ����������Ϣ�ڴ�  
@@ -432,7 +461,7 @@ BOOL GetMacAddress(char strMac[6])
 		return   FALSE;
 	}
 	if (GetAdaptersInfo(pAdapterInfo, &AdapterInfoSize) != 0) {
-		printf("���������Ϣʧ��!\n");
+		printf("���������Ϣʧ��?\n");
 		GlobalFree(pAdapterInfo);
 		return   FALSE;
 	}

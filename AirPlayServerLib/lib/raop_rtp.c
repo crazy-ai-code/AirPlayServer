@@ -55,6 +55,7 @@ struct h264codec_s {
 struct raop_rtp_s {
     logger_t *logger;
     raop_callbacks_t callbacks;
+    uint64_t generation;
 
     /* Buffer to handle all resends */
     raop_buffer_t *buffer;
@@ -70,6 +71,7 @@ struct raop_rtp_s {
     /* These variables only edited mutex locked */
     int running;
     int joined;
+    int stop_in_progress;
 
     float volume;
     int volume_changed;
@@ -140,6 +142,7 @@ raop_rtp_parse_remote(raop_rtp_t *raop_rtp, const unsigned char *remote, int rem
 raop_rtp_t *
 raop_rtp_init(logger_t *logger, raop_callbacks_t *callbacks, const unsigned char *remote, int remotelen,
         	  const char* remoteName, const char* remoteDeviceId,
+              uint64_t generation,
               const unsigned char *aeskey, const unsigned char *aesiv, const unsigned char *ecdh_secret, unsigned short timing_rport)
 {
     raop_rtp_t *raop_rtp;
@@ -152,6 +155,7 @@ raop_rtp_init(logger_t *logger, raop_callbacks_t *callbacks, const unsigned char
         return NULL;
     }
     raop_rtp->logger = logger;
+    raop_rtp->generation = generation;
     raop_rtp->timing_rport = timing_rport;
 
     memcpy(&raop_rtp->callbacks, callbacks, sizeof(raop_callbacks_t));
@@ -161,6 +165,7 @@ raop_rtp_init(logger_t *logger, raop_callbacks_t *callbacks, const unsigned char
         return NULL;
     }
     if (raop_rtp_parse_remote(raop_rtp, remote, remotelen) < 0) {
+        raop_buffer_destroy(raop_rtp->buffer);
 		free(raop_rtp);
 		return NULL;
 	}
@@ -175,6 +180,7 @@ raop_rtp_init(logger_t *logger, raop_callbacks_t *callbacks, const unsigned char
 
     raop_rtp->running = 0;
     raop_rtp->joined = 1;
+    raop_rtp->stop_in_progress = 0;
     raop_rtp->flush = NO_FLUSH;
 
     MUTEX_CREATE(raop_rtp->run_mutex);
@@ -188,7 +194,19 @@ void
 raop_rtp_destroy(raop_rtp_t *raop_rtp)
 {
     if (raop_rtp) {
+        int stop_complete = 0;
         raop_rtp_stop(raop_rtp);
+
+        /* A duplicate stop returns while the owning caller joins workers. */
+        while (!stop_complete) {
+            MUTEX_LOCK(raop_rtp->run_mutex);
+            stop_complete = raop_rtp->joined;
+            MUTEX_UNLOCK(raop_rtp->run_mutex);
+            if (!stop_complete) {
+                sleepms(1);
+            }
+        }
+
         MUTEX_DESTROY(raop_rtp->run_mutex);
         MUTEX_DESTROY(raop_rtp->time_mutex);
         COND_DESTROY(raop_rtp->time_cond);
@@ -386,7 +404,10 @@ raop_rtp_thread_time(void *arg)
     struct sockaddr_storage saddr;
     socklen_t saddrlen;
     unsigned char packet[128];
-    unsigned int packetlen;
+    int packetlen;
+    fd_set rfds;
+    struct timeval tv;
+    int nfds, ret;
     unsigned char time[32]={0x80,0xd2,0x00,0x07,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00
             ,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00
     };
@@ -408,9 +429,24 @@ raop_rtp_thread_time(void *arg)
         int sendlen = sendto(raop_rtp->tsock, (char *)time, sizeof(time), 0, (struct sockaddr *) &raop_rtp->remote_saddr, raop_rtp->remote_saddr_len);
         logger_log(raop_rtp->logger, LOGGER_DEBUG, "raop_rtp_thread_time sendlen = %d", sendlen);
 
+        FD_ZERO(&rfds);
+        FD_SET(raop_rtp->tsock, &rfds);
+        nfds = raop_rtp->tsock + 1;
+        tv.tv_sec = 0;
+        tv.tv_usec = 100000;
+        ret = select(nfds, &rfds, NULL, NULL, &tv);
+        if (ret == 0) {
+            continue;
+        }
+        if (ret < 0) {
+            continue;
+        }
         saddrlen = sizeof(saddr);
         packetlen = recvfrom(raop_rtp->tsock, (char *)packet, sizeof(packet), 0,
                              (struct sockaddr *)&saddr, &saddrlen);
+        if (packetlen < 32) {
+            continue;
+        }
         int type_t = packet[1] & ~0x80;
         logger_log(raop_rtp->logger, LOGGER_DEBUG, "raop_rtp_thread_time receive time type_t 0x%02x, packetlen = %d", type_t, packetlen);
         if (type_t == 0x53) {
@@ -529,7 +565,7 @@ raop_rtp_thread_udp(void *arg)
                     pcm_data.sample_rate = sample_rate;
                     pcm_data.channels = channels;
                     pcm_data.bits_per_sample = bits_per_sample;
-                    raop_rtp->callbacks.audio_process(raop_rtp->callbacks.cls, &pcm_data, raop_rtp->remoteName, raop_rtp->remoteDeviceId);
+                    raop_rtp->callbacks.audio_process(raop_rtp->callbacks.cls, &pcm_data, raop_rtp->remoteName, raop_rtp->remoteDeviceId, raop_rtp->generation);
                 }
                 /* Handle possible resend requests */
                 if (!no_resend) {
@@ -579,6 +615,38 @@ raop_rtp_start_audio(raop_rtp_t *raop_rtp, int use_udp, unsigned short control_r
 
     THREAD_CREATE(raop_rtp->thread, raop_rtp_thread_udp, raop_rtp);
     THREAD_CREATE(raop_rtp->thread_time, raop_rtp_thread_time, raop_rtp);
+    if (!raop_rtp->thread || !raop_rtp->thread_time) {
+        logger_log(raop_rtp->logger, LOGGER_ERR, "Creating the audio threads failed");
+        raop_rtp->running = 0;
+        raop_rtp->stop_in_progress = 1;
+        MUTEX_UNLOCK(raop_rtp->run_mutex);
+
+        if (raop_rtp->thread) {
+            THREAD_JOIN(raop_rtp->thread);
+            raop_rtp->thread = 0;
+        }
+        MUTEX_LOCK(raop_rtp->time_mutex);
+        COND_SIGNAL(raop_rtp->time_cond);
+        MUTEX_UNLOCK(raop_rtp->time_mutex);
+        if (raop_rtp->thread_time) {
+            THREAD_JOIN(raop_rtp->thread_time);
+            raop_rtp->thread_time = 0;
+        }
+
+        if (raop_rtp->csock != -1) closesocket(raop_rtp->csock);
+        if (raop_rtp->tsock != -1) closesocket(raop_rtp->tsock);
+        if (raop_rtp->dsock != -1) closesocket(raop_rtp->dsock);
+        raop_rtp->csock = -1;
+        raop_rtp->tsock = -1;
+        raop_rtp->dsock = -1;
+        raop_buffer_flush(raop_rtp->buffer, -1);
+
+        MUTEX_LOCK(raop_rtp->run_mutex);
+        raop_rtp->joined = 1;
+        raop_rtp->stop_in_progress = 0;
+        MUTEX_UNLOCK(raop_rtp->run_mutex);
+        return;
+    }
     MUTEX_UNLOCK(raop_rtp->run_mutex);
 }
 
@@ -691,20 +759,20 @@ raop_rtp_stop(raop_rtp_t *raop_rtp)
     /* Check that we are running and thread is not
      * joined (should never be while still running) */
     MUTEX_LOCK(raop_rtp->run_mutex);
-    if (!raop_rtp->running || raop_rtp->joined) {
+    if (raop_rtp->joined || raop_rtp->stop_in_progress) {
         MUTEX_UNLOCK(raop_rtp->run_mutex);
         return;
     }
+    raop_rtp->stop_in_progress = 1;
     raop_rtp->running = 0;
     MUTEX_UNLOCK(raop_rtp->run_mutex);
 
-    /* Join the thread */
-    THREAD_JOIN(raop_rtp->thread);
-
+    /* Wake the timing worker before joining either thread. */
     MUTEX_LOCK(raop_rtp->time_mutex);
     COND_SIGNAL(raop_rtp->time_cond);
     MUTEX_UNLOCK(raop_rtp->time_mutex);
 
+    THREAD_JOIN(raop_rtp->thread);
     THREAD_JOIN(raop_rtp->thread_time);
     
     if (raop_rtp->csock != -1) closesocket(raop_rtp->csock);
@@ -717,5 +785,6 @@ raop_rtp_stop(raop_rtp_t *raop_rtp)
     /* Mark thread as joined */
     MUTEX_LOCK(raop_rtp->run_mutex);
     raop_rtp->joined = 1;
+    raop_rtp->stop_in_progress = 0;
     MUTEX_UNLOCK(raop_rtp->run_mutex);
 }

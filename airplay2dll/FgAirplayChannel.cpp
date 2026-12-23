@@ -106,11 +106,13 @@ void FgAirplayChannel::unInitFFmpeg()
 
 float FgAirplayChannel::setScale(float fRatio)
 {
+	CAutoLock oLock(m_mutexVideo, "setScale");
 	m_fScaleRatio = fRatio;
 	return m_fScaleRatio;
 }
 
-int FgAirplayChannel::decodeH264Data(SFgH264Data* data, const char* remoteName, const char* remoteDeviceId) {
+int FgAirplayChannel::decodeH264Data(SFgH264Data* data, const char* remoteName, const char* remoteDeviceId, uint64_t generation) {
+	CAutoLock oLock(m_mutexVideo, "decodeH264Data");
 	int ret = 0;
 	// ULTRA-LOW LATENCY: Initialize decoder on first keyframe, but don't drop P-frames
 	// Note: This may cause brief visual artifacts until first I-frame, but eliminates 2-5s wait
@@ -176,10 +178,10 @@ int FgAirplayChannel::decodeH264Data(SFgH264Data* data, const char* remoteName, 
 		{
 			if (m_fScaleRatio < 0.9999f || m_fScaleRatio > 1.0001f) {
 				scaleH264Data(&m_sVideoFrameOri);
-				m_pCallback->outputVideo(&m_sVideoFrameScale, remoteName, remoteDeviceId);
+				m_pCallback->outputVideo(&m_sVideoFrameScale, remoteName, remoteDeviceId, generation);
 			}
 			else {
-				m_pCallback->outputVideo(&m_sVideoFrameOri, remoteName, remoteDeviceId);
+				m_pCallback->outputVideo(&m_sVideoFrameOri, remoteName, remoteDeviceId, generation);
 			}
 		}
 	}

@@ -9,7 +9,11 @@
 #include "raop.h"
 #include "FgAirplayChannel.h"
 
-typedef std::map<std::string, FgAirplayChannel*> FgAirplayChannelMap;
+struct FgAirplayChannelEntry {
+    uint64_t generation;
+    FgAirplayChannel* channel;
+};
+typedef std::map<std::string, FgAirplayChannelEntry> FgAirplayChannelMap;
 
 class FgAirplayServer
 {
@@ -25,19 +29,20 @@ public:
 
 protected:
 	void clearChannels();
-	FgAirplayChannel* getChannel(const char* remoteDeviceId);
+	FgAirplayChannel* getChannel(const char* remoteDeviceId, uint64_t generation);
+    FgAirplayChannel* findChannel(const char* remoteDeviceId, uint64_t generation);
 
-	static void connected(void* cls, const char* remoteName, const char* remoteDeviceId);
-	static void disconnected(void* cls, const char* remoteName, const char* remoteDeviceId);
+	static void connected(void* cls, const char* remoteName, const char* remoteDeviceId, uint64_t generation);
+	static void disconnected(void* cls, const char* remoteName, const char* remoteDeviceId, uint64_t generation);
 // 	static void* audio_init(void* opaque, int bits, int channels, int samplerate);
 	static void audio_set_volume(void* cls, void* session, float volume, const char* remoteName, const char* remoteDeviceId);
 	static void audio_set_metadata(void* cls, void* session, const void* buffer, int buflen, const char* remoteName, const char* remoteDeviceId);
 	static void audio_set_coverart(void* cls, void* session, const void* buffer, int buflen, const char* remoteName, const char* remoteDeviceId);
 // 	static void audio_process_ap(void* cls, void* session, const void* buffer, int buflen);
-	static void audio_process(void* cls, pcm_data_struct* data, const char* remoteName, const char* remoteDeviceId);
+	static void audio_process(void* cls, pcm_data_struct* data, const char* remoteName, const char* remoteDeviceId, uint64_t generation);
 	static void audio_flush(void* cls, void* session, const char* remoteName, const char* remoteDeviceId);
 	static void audio_destroy(void* cls, void* session, const char* remoteName, const char* remoteDeviceId);
-	static void video_process(void* cls, h264_decode_struct* data, const char* remoteName, const char* remoteDeviceId);
+	static void video_process(void* cls, h264_decode_struct* data, const char* remoteName, const char* remoteDeviceId, uint64_t generation);
 	static void log_callback(void* cls, int level, const char* msg);
 
 	static void ap_video_play(void* cls, char* url, double volume, double start_pos);

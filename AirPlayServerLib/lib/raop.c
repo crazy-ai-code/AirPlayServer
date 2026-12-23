@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <assert.h>
+#include <stdint.h>
 
 #include "raop.h"
 #include "raop_rtp.h"
@@ -32,6 +33,10 @@
 // #include <android/log.h>
 
 struct raop_s {
+	/* IPHONE_MIRROR_CONNECTION_GENERATION */
+	mutex_handle_t generation_mutex;
+	uint64_t next_generation;
+
 	/* Callbacks for audio */
 	raop_callbacks_t callbacks;
 
@@ -47,6 +52,7 @@ struct raop_s {
 
 struct raop_conn_s {
 	raop_t *raop;
+	uint64_t generation;
 	raop_rtp_t *raop_rtp;
 	raop_rtp_mirror_t *raop_rtp_mirror;
 	fairplay_t *fairplay;
@@ -76,6 +82,12 @@ conn_init(void *opaque, unsigned char *local, int locallen, unsigned char *remot
 		return NULL;
 	}
 	conn->raop = raop;
+	MUTEX_LOCK(raop->generation_mutex);
+	conn->generation = ++raop->next_generation;
+	if (conn->generation == 0) {
+		conn->generation = ++raop->next_generation;
+	}
+	MUTEX_UNLOCK(raop->generation_mutex);
 	conn->raop_rtp = NULL;
 	conn->fairplay = fairplay_init(raop->logger);
 	//fairplay_init2();
@@ -261,10 +273,14 @@ raop_init(int max_clients, raop_callbacks_t *callbacks)
 		return NULL;
 	}
 
+	MUTEX_CREATE(raop->generation_mutex);
+
 	/* Initialize the logger */
 	raop->logger = logger_init();
 	pairing = pairing_init_generate();
 	if (!pairing) {
+		logger_destroy(raop->logger);
+		MUTEX_DESTROY(raop->generation_mutex);
 		free(raop);
 		return NULL;
 	}
@@ -280,6 +296,8 @@ raop_init(int max_clients, raop_callbacks_t *callbacks)
 	httpd = httpd_init(raop->logger, &httpd_cbs, max_clients);
 	if (!httpd) {
 		pairing_destroy(pairing);
+		logger_destroy(raop->logger);
+		MUTEX_DESTROY(raop->generation_mutex);
 		free(raop);
 		return NULL;
 	}
@@ -298,6 +316,7 @@ raop_destroy(raop_t *raop)
 
 		pairing_destroy(raop->pairing);
 		httpd_destroy(raop->httpd);
+		MUTEX_DESTROY(raop->generation_mutex);
 		logger_destroy(raop->logger);
 		free(raop);
 
